@@ -58,6 +58,7 @@ SEND_TO_SCRIPT_AFTER_OMIT = 14
 _SEND_TO_GAME = (SEND_TO_WORLD, SEND_TO_QUEUE, SEND_TO_SPEEDWALK, SEND_TO_IMMEDIATE)
 
 E_OK = 0
+E_TRIGGER_NOT_FOUND = 30016
 E_NOT_FOUND = 30016
 
 # Windows-only DLL wrapper plugins replaced natively by Sona MUD
@@ -584,6 +585,46 @@ class MushRuntime:
                     t.enabled = flag
             return E_OK
 
+        def w_set_trigger_option(name: Any, option: Any, value: Any) -> int:
+            """SetTriggerOption: LocalEdit (in Prometheus's pack) turns its
+            catch-every-line CodeLine trigger on and off with it."""
+            n = str(name)
+            opt = str(option or "").lower()
+            if isinstance(value, str):
+                flag = value.strip().lower() not in ("", "0", "n", "no", "false")
+            else:
+                flag = bool(value) and value != 0
+            found = False
+            for t in rt.triggers:
+                if t.name != n:
+                    continue
+                found = True
+                if opt == "enabled":
+                    t.enabled = flag
+                elif opt == "omit_from_output":
+                    t.omit_from_output = flag
+                elif opt == "keep_evaluating":
+                    t.keep_evaluating = flag
+                elif opt == "group":
+                    t.group = str(value or "")
+            return E_OK if found else E_TRIGGER_NOT_FOUND
+
+        def w_get_trigger_option(name: Any, option: Any) -> Any:
+            n = str(name)
+            opt = str(option or "").lower()
+            for t in rt.triggers:
+                if t.name == n:
+                    if opt in ("enabled", "omit_from_output", "keep_evaluating"):
+                        return 1 if getattr(t, opt) else 0
+                    if opt in ("group", "match", "name", "script"):
+                        return getattr(t, opt)
+                    if opt == "sequence":
+                        return t.sequence
+                    if opt == "send":
+                        return t.response
+                    return None
+            return None
+
         def w_enable_trigger_group(group: Any, enabled: Any = True) -> int:
             g = str(group)
             flag = bool(enabled)
@@ -1026,6 +1067,8 @@ class MushRuntime:
         g._py_del_trigger = w_del_trigger
         g._py_enable_trigger = w_enable_trigger
         g._py_enable_trigger_group = w_enable_trigger_group
+        g._py_set_trigger_option = w_set_trigger_option
+        g._py_get_trigger_option = w_get_trigger_option
         g._py_add_alias = w_add_alias
         g._py_del_alias = w_del_alias
         g._py_enable_alias = w_enable_alias
@@ -1121,6 +1164,8 @@ class MushRuntime:
               end,
               DeleteTrigger = function(n) return _py_del_trigger(n) end,
               EnableTrigger = function(n, e) return _py_enable_trigger(n, e == nil and true or e) end,
+              SetTriggerOption = function(n, o, v) return _py_set_trigger_option(n, o, v) end,
+              GetTriggerOption = function(n, o) return _py_get_trigger_option(n, o) end,
               EnableTriggerGroup = function(g, e) return _py_enable_trigger_group(g, e == nil and true or e) end,
               AddAlias = function(n, m, r, f, sc)
                 return _py_add_alias(n, m, r, f, sc, 0, 100)
@@ -1611,7 +1656,7 @@ class MushRuntime:
                 response=response,
                 script=trig_el.attrib.get("script", ""),
                 send_to=int(trig_el.attrib.get("send_to", SEND_TO_WORLD) or 0),
-                enabled=_parse_bool(trig_el.attrib.get("enabled"), default=True),
+                enabled=_parse_bool(trig_el.attrib.get("enabled"), default=False),
                 is_regex=_parse_bool(trig_el.attrib.get("regexp"), default=False),
                 ignore_case=_parse_bool(trig_el.attrib.get("ignore_case"), default=False),
                 omit_from_output=_parse_bool(trig_el.attrib.get("omit_from_output"), default=False),
@@ -1637,7 +1682,7 @@ class MushRuntime:
                 response=response,
                 script=al_el.attrib.get("script", ""),
                 send_to=int(al_el.attrib.get("send_to", SEND_TO_WORLD) or 0),
-                enabled=_parse_bool(al_el.attrib.get("enabled"), default=True),
+                enabled=_parse_bool(al_el.attrib.get("enabled"), default=False),
                 is_regex=_parse_bool(al_el.attrib.get("regexp"), default=False),
                 ignore_case=_parse_bool(al_el.attrib.get("ignore_case"), default=False),
                 keep_evaluating=_parse_bool(al_el.attrib.get("keep_evaluating"), default=False),
