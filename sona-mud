@@ -530,6 +530,7 @@ def _run_gui(initial_world_id: Optional[str] = None) -> int:
                 history=self.history,
                 on_send=self._send_to_server,
                 on_note=self._append_system_line,
+                on_paste=self._paste_command,
             )
             self.conn = MudConnection(
                 on_line=self._on_network_line,
@@ -743,6 +744,24 @@ def _run_gui(initial_world_id: Optional[str] = None) -> int:
                 self._append_log(text)
                 self.history.add("All", text)
                 self.speech.say(text, interrupt=False)
+                return False
+
+            GLib.idle_add(_do)
+
+        def _paste_command(self, text: str) -> None:
+            """PasteCommand from a soundpack: the text goes in the command box
+            where the cursor is, over any selected text."""
+
+            def _do() -> bool:
+                e = self.cmd_entry
+                cur = e.get_text()
+                bounds = e.get_selection_bounds()
+                if bounds:
+                    start, end = min(bounds), max(bounds)
+                else:
+                    start = end = e.get_position()
+                e.set_text(cur[:start] + text + cur[end:])
+                e.set_position(start + len(text))
                 return False
 
             GLib.idle_add(_do)
@@ -1488,6 +1507,16 @@ def _run_gui(initial_world_id: Optional[str] = None) -> int:
             raw = entry.get_text()
             is_secret = not entry.get_visibility()
             _debug("command (hidden)" if is_secret else f"command {raw}")
+            if not is_secret and self.conn.connected:
+                # The soundpack's plugins may change the command first, as in
+                # MUSHclient: auto_retyping sends the last command again when
+                # Enter is pressed in an empty box.
+                raw = self.runtime.command_entered(raw)
+                if raw == "\t":
+                    return
+                if raw == "\r":
+                    entry.set_text("")
+                    return
             entry.set_text("")
             if raw and not is_secret:
                 if not self.cmd_history or self.cmd_history[-1] != raw:

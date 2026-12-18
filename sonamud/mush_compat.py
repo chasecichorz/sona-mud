@@ -313,12 +313,15 @@ class MushRuntime:
         on_note: Optional[Callable[[str], None]] = None,
         compat_log_path: Optional[Path] = None,
         world_id: str = "",
+        on_paste: Optional[Callable[[str], None]] = None,
     ):
         self.audio = audio
         self.speech = speech
         self.history = history or HistoryManager()
         self._on_send = on_send or (lambda _s: None)
         self._on_note = on_note or (lambda _s: None)
+        # PasteCommand: put text in the command box (auto_retyping's Control+P).
+        self._on_paste = on_paste or (lambda _s: None)
         self._compat_log_path = compat_log_path or (state_dir() / "compat.log")
         self.world_id = world_id
 
@@ -377,7 +380,7 @@ class MushRuntime:
 
     def close(self) -> None:
         with self._lock:
-            self._lua_call("OnPluginClose")
+            self._fire_plugin_callback("OnPluginClose")
             for t in list(self.timers.values()):
                 if t._timer:
                     t._timer.cancel()
@@ -390,12 +393,12 @@ class MushRuntime:
 
     def fire_connect(self) -> None:
         self.connected = True
-        self._lua_call("OnPluginConnect")
+        self._fire_plugin_callback("OnPluginConnect")
 
     def fire_disconnect(self) -> None:
         self.connected = False
         self._sphook_voices.clear()
-        self._lua_call("OnPluginDisconnect")
+        self._fire_plugin_callback("OnPluginDisconnect")
 
     def _log_compat(self, message: str) -> None:
         try:
@@ -738,6 +741,10 @@ class MushRuntime:
                 elif len(args) == 1:
                     rt.history.add("All", str(args[0]))
                 return (E_OK, True)
+            if r.startswith("OnPlugin"):
+                for owner, fn in rt._plugin_callbacks(r):
+                    if owner == str(pid):
+                        return (E_OK, rt._call_in_plugin(owner, r, fn, *args))
             res = rt._lua_call(r, *args)
             return (E_OK, res)
 
@@ -1113,6 +1120,12 @@ class MushRuntime:
         g._py_native_path = py_native_path
         g._py_is_connected = py_is_connected
         g._py_open_browser = py_open_browser
+
+        def py_paste_command(text: Any = "") -> str:
+            rt._on_paste("" if text is None else str(text))
+            return ""
+
+        g._py_paste_command = py_paste_command
         g._py_path_isabs = py_path_isabs
         g._py_mkdir = py_mkdir
         g._py_b64enc = py_b64enc
@@ -1196,6 +1209,7 @@ class MushRuntime:
               -- Raw telnet packets (keep-alive NOPs): Sona MUD keeps the connection alive itself.
               SendPkt = function(s) return 0 end,
               OpenBrowser = function(url) return _py_open_browser(url) end,
+              PasteCommand = function(s) return _py_paste_command(s) end,
               -- MUSHclient's notepad windows: Sona MUD has none. Taken quietly,
               -- never sent to the game.
               AppendToNotepad = function(title, ...) return true end,
@@ -1480,6 +1494,65 @@ class MushRuntime:
               end
               return "\n\tno case-insensitive file for " .. tostring(modname)
             end)
+
+            -- Each plugin's own OnPlugin... functions. In MUSHclient every
+            -- plugin has its own Lua, so two plugins can both have an
+            -- OnPluginInstall. Here they share one, so the functions a
+            -- plugin's script makes are kept under its id as it loads, and
+            -- each plugin's are called. The globals stay as they were.
+            _sona_cb = {}
+            _sona_cb_order = {}
+            local _cb_stack = {}
+            local function _cb_globals()
+              local t = {}
+              for k, v in pairs(_G) do
+                if type(k) == "string" and k:sub(1, 8) == "OnPlugin" and type(v) == "function" then
+                  t[k] = v
+                end
+              end
+              return t
+            end
+            function _sona_cb_begin()
+              table.insert(_cb_stack, _cb_globals())
+            end
+            function _sona_cb_end(pid)
+              local before = table.remove(_cb_stack) or {}
+              local mine = {}
+              for k, v in pairs(_cb_globals()) do
+                if not rawequal(before[k], v) then mine[k] = v end
+              end
+              if next(mine) ~= nil then
+                if _sona_cb[pid] == nil then table.insert(_sona_cb_order, pid) end
+                _sona_cb[pid] = _sona_cb[pid] or {}
+                for k, v in pairs(mine) do _sona_cb[pid][k] = v end
+              end
+              -- A plugin loaded by another's include: its functions are not
+              -- the outer plugin's.
+              local outer = _cb_stack[#_cb_stack]
+              if outer then
+                for k, v in pairs(mine) do outer[k] = v end
+              end
+            end
+            -- The plugins with this function, in load order, and the global
+            -- one if no plugin made it (a world file's own script).
+            function _sona_cb_list(name)
+              local ids, fns = {}, {}
+              local g = rawget(_G, name)
+              local g_owned = false
+              for _, pid in ipairs(_sona_cb_order) do
+                local f = _sona_cb[pid][name]
+                if f then
+                  table.insert(ids, pid)
+                  table.insert(fns, f)
+                  if rawequal(f, g) then g_owned = true end
+                end
+              end
+              if type(g) == "function" and not g_owned then
+                table.insert(ids, "")
+                table.insert(fns, g)
+              end
+              return ids, fns
+            end
             """
         )
 
@@ -1528,7 +1601,7 @@ class MushRuntime:
         for xml_file in info.xml_plugins:
             self.load_xml_file(xml_file)
 
-        self._lua_call("OnPluginInstall")
+        self._fire_plugin_callback("OnPluginInstall")
         return info
 
     def _should_skip_xml(self, xml_path: Path, raw_text: str) -> bool:
@@ -1578,6 +1651,17 @@ class MushRuntime:
             self.plugins[plugin_id] = {"id": plugin_id, "name": plugin_name, "path": str(p)}
             self.plugin_vars.setdefault(plugin_id, {})
 
+        if plugin_el is not None:
+            self._lua_call("_sona_cb_begin")
+        try:
+            self._load_plugin_body(p, root, plugin_id, plugin_name)
+        finally:
+            if plugin_el is not None:
+                self._lua_call("_sona_cb_end", plugin_id)
+        return True
+
+    def _load_plugin_body(self, p: Path, root: ET.Element, plugin_id: str, plugin_name: str) -> None:
+        """A plugin's includes, items and scripts."""
         # Resolve <include name="..."/> elements first
         for inc_el in root.findall(".//include"):
             inc_name = (inc_el.attrib.get("name") or "").strip()
@@ -1622,7 +1706,48 @@ class MushRuntime:
         finally:
             self._current_plugin = before
 
-        return True
+    def _plugin_callbacks(self, name: str) -> list[tuple[str, Any]]:
+        """(plugin id, function) for each plugin that has this OnPlugin...
+        function, in load order; plugin id "" for a world file's own."""
+        with self._lock:
+            try:
+                ids, fns = self._lua.globals()._sona_cb_list(name)
+            except Exception as exc:
+                self._log_compat(f"Lua call error in {name}: {exc}")
+                return []
+            n = len(ids)
+            return [(str(ids[i + 1]), fns[i + 1]) for i in range(n)]
+
+    def _call_in_plugin(self, plugin_id: str, name: str, fn: Any, *args: Any) -> Any:
+        with self._lock:
+            before, self._current_plugin = self._current_plugin, plugin_id
+            try:
+                return fn(*args)
+            except Exception as exc:
+                who = self.plugins.get(plugin_id, {}).get("name", "") if plugin_id else ""
+                self._log_compat(f"Lua call error in {name}{f' ({who})' if who else ''}: {exc}")
+                return None
+            finally:
+                self._current_plugin = before
+
+    def _fire_plugin_callback(self, name: str, *args: Any) -> None:
+        """Call OnPluginInstall, OnPluginConnect... in every plugin that has
+        one, as MUSHclient does."""
+        for pid, fn in self._plugin_callbacks(name):
+            self._call_in_plugin(pid, name, fn, *args)
+
+    def command_entered(self, command: str) -> str:
+        """Enter pressed in the command box: each plugin's
+        OnPluginCommandEntered may change the command, as in MUSHclient.
+        Returns the command to send; "\\t" means send nothing and leave the
+        command box as it is, "\\r" send nothing and clear it."""
+        for pid, fn in self._plugin_callbacks("OnPluginCommandEntered"):
+            res = self._call_in_plugin(pid, "OnPluginCommandEntered", fn, command)
+            if isinstance(res, str):
+                if res in ("\t", "\r"):
+                    return res
+                command = res
+        return command
 
     def _load_items(self, root: ET.Element, plugin_id: str = "") -> int:
         """Variables, triggers and aliases from a plugin, a world file, or
